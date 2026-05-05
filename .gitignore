@@ -1,0 +1,20 @@
+# Java / Maven
+backend/target/
+*.jar
+*.class
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Environment & IDE
+.env
+.idea/
+.vscode/
+*.log
