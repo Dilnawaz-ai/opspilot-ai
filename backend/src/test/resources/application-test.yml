@@ -1,0 +1,25 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:opspilottest;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+opspilot:
+  kafka:
+    enabled: false
+  seed:
+    enabled: false
+  ai-service:
+    base-url: http://localhost:19999
+    timeout-ms: 400
+  detection:
+    error-burst-threshold: 3
+    error-window-minutes: 10
+    latency-threshold-ms: 3000
