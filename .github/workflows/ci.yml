@@ -31,7 +31,7 @@ jobs:
         working-directory: ai-service
         run: |
           pip install -r requirements.txt
-          pytest -v
+          python -m pytest -v
 
   frontend-test:
     runs-on: ubuntu-latest
