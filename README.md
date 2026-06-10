@@ -52,6 +52,8 @@ docker compose up --build
 ```bash
 cd backend
 mvn test
+# Run locally without Docker/PostgreSQL using the in-memory H2 dev profile:
+mvn spring-boot:run -Dspring-boot.run.profiles=dev
 ```
 
 #### AI Service (Python + FastAPI)
