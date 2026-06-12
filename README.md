@@ -2,6 +2,12 @@
 
 **AI-Powered Incident Detection, Investigation & Resolution Platform**
 
+[![CI](https://github.com/Dilnawaz-ai/opspilot-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Dilnawaz-ai/opspilot-ai/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-4f46e5?style=flat-square)](https://dilnawaz-ai.github.io/opspilot-ai/)
+
+> **Live Interactive Demo:** [https://dilnawaz-ai.github.io/opspilot-ai/](https://dilnawaz-ai.github.io/opspilot-ai/)  
+> Click **"Enter Interactive Demo Sandbox"** (or sign in with `admin@opspilot.ai` / `OpsPilot@123`) to explore microservice health, `INC-101` AI Root Cause Analysis, log/trace search, and MTTR/MTTA analytics directly in the browser.
+
 OpsPilot AI is an enterprise-grade incident intelligence platform designed for distributed microservice architectures. It ingests application logs and latency/error telemetry idempotently via REST & Apache Kafka, automatically detects service degradation bursts, correlates traces, and invokes an AI Root Cause Analysis (RCA) service to generate verifiable troubleshooting hypotheses and recommendations.
 
 ---
