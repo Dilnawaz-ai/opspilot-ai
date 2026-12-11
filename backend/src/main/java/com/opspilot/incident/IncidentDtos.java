@@ -103,4 +103,19 @@ public final class IncidentDtos {
             List<CommentView> comments,
             AiAnalysisView latestAnalysis
     ) {}
+
+    public record PostmortemReportView(
+            String incidentKey,
+            String serviceName,
+            String title,
+            IncidentSeverity severity,
+            IncidentStatus status,
+            Long timeToAcknowledgeSeconds,
+            Long timeToResolveSeconds,
+            String rootCause,
+            Double confidence,
+            List<String> recommendations,
+            String markdownReport,
+            Instant generatedAt
+    ) {}
 }

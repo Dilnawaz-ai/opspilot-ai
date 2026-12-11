@@ -397,6 +397,60 @@ public class IncidentService {
                 saved.getPriority(), saved.getStatus(), saved.getFeedbackNote(), saved.getUpdatedAt());
     }
 
+    @Transactional(readOnly = true)
+    public IncidentDtos.PostmortemReportView generatePostmortem(UUID organizationId, UUID incidentId) {
+        IncidentDtos.IncidentDetailView detail = getIncidentDetail(organizationId, incidentId);
+        IncidentDtos.IncidentSummaryView inc = detail.incident();
+
+        Long ttaSeconds = inc.acknowledgedAt() != null
+                ? java.time.Duration.between(inc.detectedAt(), inc.acknowledgedAt()).getSeconds()
+                : null;
+        Long ttrSeconds = inc.resolvedAt() != null
+                ? java.time.Duration.between(inc.detectedAt(), inc.resolvedAt()).getSeconds()
+                : null;
+
+        IncidentDtos.AiAnalysisView ai = detail.latestAnalysis();
+        String rootCause = ai != null && ai.rootCause() != null ? ai.rootCause() : "Pending investigation";
+        Double confidence = ai != null ? ai.confidence() : null;
+        List<String> recTitles = ai != null
+                ? ai.recommendations().stream().map(r -> "[" + r.status() + "] " + r.title()).toList()
+                : List.of();
+
+        StringBuilder md = new StringBuilder();
+        md.append("# Incident Postmortem: ").append(inc.incidentKey()).append('\n');
+        md.append("- **Service:** ").append(inc.serviceName()).append('\n');
+        md.append("- **Title:** ").append(inc.title()).append('\n');
+        md.append("- **Severity / Status:** ").append(inc.severity()).append(" / ").append(inc.status()).append('\n');
+        md.append("- **Detected At (UTC):** ").append(inc.detectedAt()).append('\n');
+        md.append("- **Time to Acknowledge:** ").append(ttaSeconds != null ? ttaSeconds + "s" : "N/A").append('\n');
+        md.append("- **Time to Resolve:** ").append(ttrSeconds != null ? ttrSeconds + "s" : "Open").append('\n');
+        md.append("\n## Suspected Root Cause\n").append(rootCause);
+        if (confidence != null) {
+            md.append(" (confidence: ").append(Math.round(confidence * 100)).append("%)");
+        }
+        md.append("\n\n## Action Items\n");
+        if (recTitles.isEmpty()) {
+            md.append("- No recommendations recorded.\n");
+        } else {
+            recTitles.forEach(t -> md.append("- ").append(t).append('\n'));
+        }
+
+        return new IncidentDtos.PostmortemReportView(
+                inc.incidentKey(),
+                inc.serviceName(),
+                inc.title(),
+                inc.severity(),
+                inc.status(),
+                ttaSeconds,
+                ttrSeconds,
+                rootCause,
+                confidence,
+                recTitles,
+                md.toString(),
+                Instant.now()
+        );
+    }
+
     private Incident requireIncident(UUID organizationId, UUID incidentId) {
         return incidentRepository.findByIdAndOrganizationId(incidentId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Incident not found: " + incidentId));

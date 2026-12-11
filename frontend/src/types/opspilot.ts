@@ -100,6 +100,21 @@ export interface IncidentDetail {
   latestAnalysis: AiAnalysis | null;
 }
 
+export interface PostmortemReport {
+  incidentKey: string;
+  serviceName: string;
+  title: string;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  timeToAcknowledgeSeconds?: number | null;
+  timeToResolveSeconds?: number | null;
+  rootCause: string;
+  confidence?: number | null;
+  recommendations: string[];
+  markdownReport: string;
+  generatedAt: string;
+}
+
 export interface TelemetryLog {
   id: string;
   eventId: string;

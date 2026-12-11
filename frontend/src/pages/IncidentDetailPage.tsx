@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Brain, CheckCircle2, MessageSquare, Sparkles } from 'lucide-react';
+import { ArrowLeft, Brain, CheckCircle2, Download, MessageSquare, Sparkles } from 'lucide-react';
 import { StatusBadge } from '../components/StatusBadge';
 import { api } from '../services/api';
-import { IncidentDetail, IncidentStatus, Role, UserSummary } from '../types/opspilot';
+import { IncidentDetail, IncidentStatus, PostmortemReport, Role, UserSummary } from '../types/opspilot';
 
 interface IncidentDetailPageProps {
   incidentId: string;
@@ -20,6 +20,7 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
   onUpdated,
 }) => {
   const [detail, setDetail] = useState<IncidentDetail | null>(null);
+  const [postmortem, setPostmortem] = useState<PostmortemReport | null>(null);
   const [comment, setComment] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
 
@@ -75,6 +76,11 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
     await load();
   };
 
+  const handleExportPostmortem = async () => {
+    const report = await api.getPostmortem(incident.id);
+    setPostmortem(report);
+  };
+
   return (
     <div className="space-y-6">
       <button
@@ -99,6 +105,13 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
 
           {role !== 'VIEWER' && (
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => void handleExportPostmortem()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export Postmortem
+              </button>
               <select
                 value={incident.assignedToId ?? ''}
                 onChange={(e) => void handleAssign(e.target.value)}
@@ -128,6 +141,25 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
           )}
         </div>
       </div>
+
+      {postmortem && (
+        <div className="rounded-xl border border-indigo-500/40 bg-panel p-5">
+          <div className="mb-2 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">
+              Postmortem Report — {postmortem.incidentKey}
+            </h3>
+            <button
+              onClick={() => setPostmortem(null)}
+              className="text-xs text-slate-400 hover:text-white"
+            >
+              Close
+            </button>
+          </div>
+          <pre className="overflow-x-auto rounded-lg border border-panelBorder bg-slate-900/80 p-4 font-mono text-xs text-slate-200">
+            {postmortem.markdownReport}
+          </pre>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div className="space-y-4 rounded-xl border border-indigo-500/30 bg-panel p-5 lg:col-span-2">

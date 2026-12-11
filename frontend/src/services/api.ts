@@ -9,6 +9,7 @@ import {
   IncidentSummary,
   RecommendationItem,
   RecommendationStatus,
+  PostmortemReport,
   ServiceItem,
   TelemetryLog,
   UserSummary,
@@ -628,5 +629,41 @@ export const api = {
   async listAuditLogs(): Promise<AuditLogItem[]> {
     if (isDemoMode()) return [...demoAudit];
     return request<AuditLogItem[]>('/api/v1/audit');
+  },
+
+  async getPostmortem(id: string): Promise<PostmortemReport> {
+    if (isDemoMode()) {
+      const detail = await this.getIncidentDetail(id);
+      const inc = detail.incident;
+      const ai = detail.latestAnalysis;
+      const rootCause = ai?.rootCause ?? 'Pending investigation';
+      const recs = ai?.recommendations.map((r) => `[${r.status}] ${r.title}`) ?? [];
+      const markdownReport = [
+        `# Incident Postmortem: ${inc.incidentKey}`,
+        `- **Service:** ${inc.serviceName}`,
+        `- **Title:** ${inc.title}`,
+        `- **Severity / Status:** ${inc.severity} / ${inc.status}`,
+        `- **Detected At (UTC):** ${inc.detectedAt}`,
+        '',
+        '## Suspected Root Cause',
+        rootCause,
+        '',
+        '## Action Items',
+        ...(recs.length ? recs.map((r) => `- ${r}`) : ['- No recommendations recorded.']),
+      ].join('\n');
+      return {
+        incidentKey: inc.incidentKey,
+        serviceName: inc.serviceName,
+        title: inc.title,
+        severity: inc.severity,
+        status: inc.status,
+        rootCause,
+        confidence: ai?.confidence ?? null,
+        recommendations: recs,
+        markdownReport,
+        generatedAt: new Date().toISOString(),
+      };
+    }
+    return request<PostmortemReport>(`/api/v1/incidents/${id}/postmortem`);
   },
 };

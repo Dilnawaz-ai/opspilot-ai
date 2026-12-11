@@ -124,6 +124,14 @@ class OpsPilotIntegrationTest {
                         ))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("RESOLVED"));
+
+        // Export postmortem report
+        mockMvc.perform(get("/api/v1/incidents/" + incidentId + "/postmortem")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.serviceName").value("payment-service"))
+                .andExpect(jsonPath("$.status").value("RESOLVED"))
+                .andExpect(jsonPath("$.markdownReport").value(org.hamcrest.Matchers.containsString("Incident Postmortem")));
     }
 
     @Test

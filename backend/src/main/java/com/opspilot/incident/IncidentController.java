@@ -84,6 +84,12 @@ public class IncidentController {
         return incidentService.getLatestAnalysis(SecurityUtils.currentUser().getOrganizationId(), id);
     }
 
+    @GetMapping("/incidents/{id}/postmortem")
+    @PreAuthorize("hasAnyRole('ADMIN', 'ENGINEER', 'VIEWER')")
+    public IncidentDtos.PostmortemReportView getPostmortem(@PathVariable UUID id) {
+        return incidentService.generatePostmortem(SecurityUtils.currentUser().getOrganizationId(), id);
+    }
+
     @PatchMapping("/recommendations/{id}")
     @PreAuthorize("hasAnyRole('ADMIN', 'ENGINEER')")
     public IncidentDtos.RecommendationView updateRecommendation(
