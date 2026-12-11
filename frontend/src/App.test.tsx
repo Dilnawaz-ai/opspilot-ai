@@ -17,5 +17,15 @@ describe('OpsPilot AI Dashboard', () => {
       expect(screen.getAllByText('payment-service').length).toBeGreaterThan(0);
       expect(screen.getByText('INC-101')).toBeInTheDocument();
     });
+
+    fireEvent.click(screen.getByText('INC-101'));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Export Postmortem/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Export Postmortem/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Postmortem Report — INC-101/i)).toBeInTheDocument();
+    });
   });
 });
