@@ -55,7 +55,8 @@ public class AnalyticsService {
                 .orElse(0.0);
 
         double mttr = incidents.stream()
-                .filter(i -> i.getResolvedAt() != null)
+                .filter(i -> (i.getStatus() == IncidentStatus.RESOLVED || i.getStatus() == IncidentStatus.CLOSED)
+                        && i.getResolvedAt() != null)
                 .mapToDouble(i -> Duration.between(i.getDetectedAt(), i.getResolvedAt()).toSeconds() / 60.0)
                 .average()
                 .orElse(0.0);
@@ -67,9 +68,10 @@ public class AnalyticsService {
                 ? 100.0
                 : Math.round(((healthyServices * 100.0) / services.size()) * 10.0) / 10.0;
 
-        long analyzedCount = incidents.stream()
-                .filter(i -> analysisRepository.findFirstByIncidentIdOrderByCreatedAtDesc(i.getId()).isPresent())
-                .count();
+        long analyzedCount = incidents.isEmpty()
+                ? 0
+                : analysisRepository.findAnalyzedIncidentIds(
+                        incidents.stream().map(Incident::getId).toList()).size();
         double aiCompletion = total == 0 ? 100.0 : Math.round(((analyzedCount * 100.0) / total) * 10.0) / 10.0;
 
         Map<UUID, Long> countsByService = new HashMap<>();

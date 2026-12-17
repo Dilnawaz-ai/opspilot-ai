@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.opspilot.audit.AuditService;
 import com.opspilot.common.ResourceNotFoundException;
 import com.opspilot.notification.NotificationService;
+import com.opspilot.organization.OrganizationMemberRepository;
 import com.opspilot.service.MonitoredService;
 import com.opspilot.service.MonitoredServiceRepository;
 import com.opspilot.service.ServiceHealthStatus;
@@ -16,12 +17,22 @@ import com.opspilot.user.User;
 import com.opspilot.user.UserRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.*;
 
 @Service
 public class IncidentService {
+
+    private static final List<IncidentStatus> ACTIVE_STATUSES =
+            List.of(IncidentStatus.OPEN, IncidentStatus.INVESTIGATING, IncidentStatus.MITIGATED);
+    private static final Map<String, Integer> PRIORITY_RANK = Map.of(
+            "CRITICAL", 0,
+            "HIGH", 1,
+            "MEDIUM", 2,
+            "LOW", 3
+    );
 
     private final IncidentRepository incidentRepository;
     private final IncidentEventRepository eventRepository;
@@ -32,10 +43,13 @@ public class IncidentService {
     private final MonitoredServiceRepository serviceRepository;
     private final TelemetryEventRepository telemetryRepository;
     private final UserRepository userRepository;
+    private final OrganizationMemberRepository memberRepository;
+    private final IncidentKeyGenerator incidentKeyGenerator;
     private final AiAnalyzerClient aiAnalyzerClient;
     private final NotificationService notificationService;
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
 
     public IncidentService(
             IncidentRepository incidentRepository,
@@ -47,10 +61,13 @@ public class IncidentService {
             MonitoredServiceRepository serviceRepository,
             TelemetryEventRepository telemetryRepository,
             UserRepository userRepository,
+            OrganizationMemberRepository memberRepository,
+            IncidentKeyGenerator incidentKeyGenerator,
             AiAnalyzerClient aiAnalyzerClient,
             NotificationService notificationService,
             AuditService auditService,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            TransactionTemplate transactionTemplate) {
         this.incidentRepository = incidentRepository;
         this.eventRepository = eventRepository;
         this.assignmentRepository = assignmentRepository;
@@ -60,10 +77,13 @@ public class IncidentService {
         this.serviceRepository = serviceRepository;
         this.telemetryRepository = telemetryRepository;
         this.userRepository = userRepository;
+        this.memberRepository = memberRepository;
+        this.incidentKeyGenerator = incidentKeyGenerator;
         this.aiAnalyzerClient = aiAnalyzerClient;
         this.notificationService = notificationService;
         this.auditService = auditService;
         this.objectMapper = objectMapper;
+        this.transactionTemplate = transactionTemplate;
     }
 
     @Transactional(readOnly = true)
@@ -72,9 +92,34 @@ public class IncidentService {
         serviceRepository.findByOrganizationIdOrderByNameAsc(organizationId)
                 .forEach(s -> serviceNames.put(s.getId(), s.getName()));
 
-        return incidentRepository.findByOrganizationIdOrderByDetectedAtDesc(organizationId).stream()
+        List<Incident> incidents = incidentRepository.findByOrganizationIdOrderByDetectedAtDesc(organizationId).stream()
                 .filter(i -> statusFilter == null || i.getStatus() == statusFilter)
-                .map(i -> toSummary(i, serviceNames.getOrDefault(i.getServiceId(), "unknown")))
+                .toList();
+        if (incidents.isEmpty()) {
+            return List.of();
+        }
+
+        List<UUID> incidentIds = incidents.stream().map(Incident::getId).toList();
+        Map<UUID, IncidentAssignment> activeAssignByIncident = new HashMap<>();
+        Set<UUID> assigneeIds = new HashSet<>();
+        for (IncidentAssignment a : assignmentRepository.findByIncidentIdInAndActiveTrue(incidentIds)) {
+            activeAssignByIncident.merge(a.getIncidentId(), a,
+                    (a1, a2) -> a1.getAssignedAt().isAfter(a2.getAssignedAt()) ? a1 : a2);
+            assigneeIds.add(a.getAssignedTo());
+        }
+
+        Map<UUID, String> userNames = new HashMap<>();
+        if (!assigneeIds.isEmpty()) {
+            userRepository.findAllById(assigneeIds).forEach(u -> userNames.put(u.getId(), u.getName()));
+        }
+
+        return incidents.stream()
+                .map(i -> {
+                    IncidentAssignment assign = activeAssignByIncident.get(i.getId());
+                    UUID assignedId = assign != null ? assign.getAssignedTo() : null;
+                    String assignedName = assignedId != null ? userNames.get(assignedId) : null;
+                    return toSummaryWithAssignee(i, serviceNames.getOrDefault(i.getServiceId(), "unknown"), assignedId, assignedName);
+                })
                 .toList();
     }
 
@@ -85,13 +130,13 @@ public class IncidentService {
                 .orElseThrow(() -> new ResourceNotFoundException("Service not found: " + request.serviceId()));
 
         Instant now = Instant.now();
-        long seq = incidentRepository.countByOrganizationId(organizationId) + 101;
+        String incidentKey = incidentKeyGenerator.nextKey(organizationId);
 
         Incident incident = new Incident();
         incident.setId(UUID.randomUUID());
         incident.setOrganizationId(organizationId);
         incident.setServiceId(service.getId());
-        incident.setIncidentKey("INC-" + seq);
+        incident.setIncidentKey(incidentKey);
         incident.setTitle(request.title().trim());
         incident.setDescription(request.description());
         incident.setSeverity(request.severity());
@@ -105,7 +150,7 @@ public class IncidentService {
         Incident saved = incidentRepository.save(incident);
         eventRepository.save(new IncidentEvent(
                 UUID.randomUUID(), saved.getId(), "INCIDENT_CREATED", actorUserId,
-                "{\"severity\":\"" + saved.getSeverity() + "\"}", now));
+                serializeJson(Map.of("severity", saved.getSeverity().name())), now));
         auditService.record(organizationId, actorUserId, "INCIDENT_CREATED", "INCIDENT",
                 saved.getIncidentKey(), saved.getTitle());
         notificationService.notifyIncidentOpened(saved, service.getName());
@@ -119,11 +164,22 @@ public class IncidentService {
         MonitoredService service = serviceRepository.findById(incident.getServiceId()).orElse(null);
         String serviceName = service != null ? service.getName() : "unknown";
 
-        Map<UUID, String> userNames = new HashMap<>();
-        userRepository.findAll().forEach(u -> userNames.put(u.getId(), u.getName()));
+        List<IncidentEvent> rawEvents = eventRepository.findByIncidentIdOrderByCreatedAtAsc(incidentId);
+        List<IncidentComment> rawComments = commentRepository.findByIncidentIdOrderByCreatedAtAsc(incidentId);
 
-        List<IncidentDtos.TimelineEventView> timeline = eventRepository
-                .findByIncidentIdOrderByCreatedAtAsc(incidentId).stream()
+        Set<UUID> referencedUserIds = new HashSet<>();
+        rawEvents.stream().map(IncidentEvent::getActorUserId).filter(Objects::nonNull).forEach(referencedUserIds::add);
+        rawComments.stream().map(IncidentComment::getUserId).filter(Objects::nonNull).forEach(referencedUserIds::add);
+        assignmentRepository.findFirstByIncidentIdAndActiveTrueOrderByAssignedAtDesc(incidentId)
+                .map(IncidentAssignment::getAssignedTo)
+                .ifPresent(referencedUserIds::add);
+
+        Map<UUID, String> userNames = new HashMap<>();
+        if (!referencedUserIds.isEmpty()) {
+            userRepository.findAllById(referencedUserIds).forEach(u -> userNames.put(u.getId(), u.getName()));
+        }
+
+        List<IncidentDtos.TimelineEventView> timeline = rawEvents.stream()
                 .map(ev -> new IncidentDtos.TimelineEventView(
                         ev.getId(),
                         ev.getEventType(),
@@ -133,8 +189,7 @@ public class IncidentService {
                 ))
                 .toList();
 
-        List<IncidentDtos.CommentView> comments = commentRepository
-                .findByIncidentIdOrderByCreatedAtAsc(incidentId).stream()
+        List<IncidentDtos.CommentView> comments = rawComments.stream()
                 .map(c -> new IncidentDtos.CommentView(
                         c.getId(),
                         c.getUserId(),
@@ -169,25 +224,35 @@ public class IncidentService {
         if (request.status() == IncidentStatus.INVESTIGATING && incident.getAcknowledgedAt() == null) {
             incident.setAcknowledgedAt(now);
         }
-        if ((request.status() == IncidentStatus.RESOLVED || request.status() == IncidentStatus.CLOSED)
-                && incident.getResolvedAt() == null) {
-            incident.setResolvedAt(now);
+        if (request.status() == IncidentStatus.RESOLVED || request.status() == IncidentStatus.CLOSED) {
+            if (incident.getResolvedAt() == null) {
+                incident.setResolvedAt(now);
+            }
+        } else {
+            incident.setResolvedAt(null);
         }
 
         Incident saved = incidentRepository.save(incident);
 
         MonitoredService service = serviceRepository.findById(saved.getServiceId()).orElse(null);
         if (service != null && (request.status() == IncidentStatus.RESOLVED || request.status() == IncidentStatus.CLOSED)) {
-            service.setHealthStatus(ServiceHealthStatus.HEALTHY);
-            service.setErrorRate(0.4);
-            service.setAvgLatencyMs(92.0);
-            serviceRepository.save(service);
+            boolean otherActive = incidentRepository.existsByOrganizationIdAndServiceIdAndStatusInAndIdNot(
+                    organizationId, service.getId(), ACTIVE_STATUSES, saved.getId());
+            if (!otherActive) {
+                service.setHealthStatus(ServiceHealthStatus.HEALTHY);
+                service.setErrorRate(0.0);
+                service.setAvgLatencyMs(0.0);
+                serviceRepository.save(service);
+            }
         }
 
-        String note = request.note() != null ? request.note().replace("\"", "'") : "";
+        Map<String, Object> statusPayload = new LinkedHashMap<>();
+        statusPayload.put("from", oldStatus.name());
+        statusPayload.put("to", request.status().name());
+        statusPayload.put("note", request.note() != null ? request.note() : "");
         eventRepository.save(new IncidentEvent(
                 UUID.randomUUID(), saved.getId(), "STATUS_CHANGED", actorUserId,
-                "{\"from\":\"" + oldStatus + "\",\"to\":\"" + request.status() + "\",\"note\":\"" + note + "\"}",
+                serializeJson(statusPayload),
                 now));
         auditService.record(organizationId, actorUserId, "INCIDENT_STATUS_UPDATED", "INCIDENT",
                 saved.getIncidentKey(), oldStatus + " -> " + request.status());
@@ -199,6 +264,9 @@ public class IncidentService {
     public IncidentDtos.IncidentSummaryView assignEngineer(
             UUID organizationId, UUID actorUserId, UUID incidentId, IncidentDtos.AssignRequest request) {
         Incident incident = requireIncident(organizationId, incidentId);
+        if (!memberRepository.existsByOrganizationIdAndUserId(organizationId, request.assigneeUserId())) {
+            throw new ResourceNotFoundException("Assignee user not found in organization: " + request.assigneeUserId());
+        }
         User assignee = userRepository.findById(request.assigneeUserId())
                 .orElseThrow(() -> new ResourceNotFoundException("Assignee user not found: " + request.assigneeUserId()));
 
@@ -220,9 +288,12 @@ public class IncidentService {
             incidentRepository.save(incident);
         }
 
+        Map<String, Object> assignPayload = new LinkedHashMap<>();
+        assignPayload.put("assigneeId", assignee.getId().toString());
+        assignPayload.put("assigneeName", assignee.getName());
         eventRepository.save(new IncidentEvent(
                 UUID.randomUUID(), incidentId, "ENGINEER_ASSIGNED", actorUserId,
-                "{\"assigneeId\":\"" + assignee.getId() + "\",\"assigneeName\":\"" + assignee.getName() + "\"}",
+                serializeJson(assignPayload),
                 now));
         auditService.record(organizationId, actorUserId, "INCIDENT_ASSIGNED", "INCIDENT",
                 incident.getIncidentKey(), "Assigned to " + assignee.getEmail());
@@ -243,128 +314,149 @@ public class IncidentService {
         String authorName = userRepository.findById(actorUserId).map(User::getName).orElse("Engineer");
         eventRepository.save(new IncidentEvent(
                 UUID.randomUUID(), incidentId, "COMMENT_ADDED", actorUserId,
-                "{\"commentId\":\"" + saved.getId() + "\"}", now));
+                serializeJson(Map.of("commentId", saved.getId().toString())), now));
         auditService.record(organizationId, actorUserId, "INCIDENT_COMMENT_ADDED", "INCIDENT",
                 incident.getIncidentKey(), "Added investigation comment");
 
         return new IncidentDtos.CommentView(saved.getId(), saved.getUserId(), authorName, saved.getComment(), saved.getCreatedAt());
     }
 
-    @Transactional
+    private record AnalysisInputContext(
+            String incidentKey,
+            String serviceName,
+            AiAnalyzerClient.AiAnalyzeRequest request,
+            List<String> errorMessages,
+            List<String> traceIds,
+            Map<String, Object> metrics
+    ) {}
+
     public IncidentDtos.AiAnalysisView triggerAiAnalysis(UUID organizationId, UUID actorUserId, UUID incidentId) {
-        Incident incident = requireIncident(organizationId, incidentId);
-        MonitoredService service = serviceRepository.findById(incident.getServiceId())
-                .orElseThrow(() -> new ResourceNotFoundException("Service not found for incident"));
+        AnalysisInputContext ctx = transactionTemplate.execute(status -> {
+            Incident incident = requireIncident(organizationId, incidentId);
+            MonitoredService service = serviceRepository.findById(incident.getServiceId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Service not found for incident"));
 
-        List<TelemetryEvent> logs = telemetryRepository
-                .findTop100ByOrganizationIdAndServiceIdOrderByOccurredAtDesc(organizationId, service.getId());
+            List<TelemetryEvent> logs = telemetryRepository
+                    .findTop100ByOrganizationIdAndServiceIdOrderByOccurredAtDesc(organizationId, service.getId());
 
-        List<String> errorMessages = logs.stream()
-                .filter(e -> e.getEventType() == TelemetryEventType.ERROR || e.getEventType() == TelemetryEventType.WARN)
-                .map(TelemetryEvent::getMessage)
-                .distinct()
-                .limit(10)
-                .toList();
+            List<String> errorMessages = logs.stream()
+                    .filter(e -> e.getEventType() == TelemetryEventType.ERROR || e.getEventType() == TelemetryEventType.WARN)
+                    .map(TelemetryEvent::getMessage)
+                    .distinct()
+                    .limit(10)
+                    .toList();
 
-        if (errorMessages.isEmpty()) {
-            errorMessages = List.of(incident.getDescription() != null ? incident.getDescription() : incident.getTitle());
-        }
+            if (errorMessages.isEmpty()) {
+                errorMessages = List.of(incident.getDescription() != null ? incident.getDescription() : incident.getTitle());
+            }
 
-        List<String> traceIds = logs.stream()
-                .map(TelemetryEvent::getTraceId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .limit(5)
-                .toList();
+            List<String> traceIds = logs.stream()
+                    .map(TelemetryEvent::getTraceId)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .limit(5)
+                    .toList();
 
-        Map<String, Object> metrics = new LinkedHashMap<>();
-        metrics.put("error_rate", incident.getErrorRate() != null ? incident.getErrorRate() : service.getErrorRate());
-        metrics.put("avg_latency_ms", incident.getAvgLatencyMs() != null ? incident.getAvgLatencyMs() : service.getAvgLatencyMs());
-        metrics.put("cpu_usage", service.getCpuUsage());
-        metrics.put("memory_usage", service.getMemoryUsage());
+            Map<String, Object> metrics = new LinkedHashMap<>();
+            metrics.put("error_rate", incident.getErrorRate() != null ? incident.getErrorRate() : service.getErrorRate());
+            metrics.put("avg_latency_ms", incident.getAvgLatencyMs() != null ? incident.getAvgLatencyMs() : service.getAvgLatencyMs());
+            metrics.put("cpu_usage", service.getCpuUsage());
+            metrics.put("memory_usage", service.getMemoryUsage());
 
-        AiAnalyzerClient.AiAnalyzeResponse remote = aiAnalyzerClient.analyze(
-                new AiAnalyzerClient.AiAnalyzeRequest(
-                        incident.getIncidentKey(),
-                        service.getName(),
-                        incident.getTitle(),
-                        errorMessages,
-                        traceIds,
-                        metrics
-                )
-        );
-
-        Instant now = Instant.now();
-        AiAnalysis analysis = new AiAnalysis();
-        analysis.setId(UUID.randomUUID());
-        analysis.setIncidentId(incidentId);
-        analysis.setCreatedAt(now);
-
-        List<AiAnalyzerClient.AiRecommendationItem> recItems;
-        List<String> evidenceList;
-
-        if (remote != null && remote.possibleRootCauses() != null && !remote.possibleRootCauses().isEmpty()) {
-            AiAnalyzerClient.PossibleRootCause top = remote.possibleRootCauses().get(0);
-            analysis.setStatus(AnalysisStatus.COMPLETED);
-            analysis.setSummary(remote.summary());
-            analysis.setRootCause(top.cause());
-            analysis.setConfidence(top.confidence());
-            analysis.setModelUsed(remote.modelUsed() != null ? remote.modelUsed() : "opspilot-ai-service");
-            evidenceList = top.evidence() != null ? top.evidence() : errorMessages;
-            recItems = remote.recommendations() != null ? remote.recommendations() : List.of();
-        } else {
-            // Resilient fallback if AI microservice is temporarily offline
-            analysis.setStatus(AnalysisStatus.FAILED_FALLBACK);
-            analysis.setSummary("Fallback heuristic investigation for " + service.getName());
-            analysis.setRootCause(inferFallbackCause(errorMessages, metrics));
-            analysis.setConfidence(0.72);
-            analysis.setModelUsed("backend-heuristic-fallback");
-            evidenceList = errorMessages;
-            recItems = List.of(
-                    new AiAnalyzerClient.AiRecommendationItem(
-                            "Inspect recent errors and dependency saturation",
-                            "Review connection pools, downstream timeouts, and thread pool metrics for " + service.getName(),
-                            "INFRASTRUCTURE",
-                            "HIGH"),
-                    new AiAnalyzerClient.AiRecommendationItem(
-                            "Correlate distributed traces",
-                            "Check trace IDs " + String.join(", ", traceIds) + " across upstream and downstream services.",
-                            "OBSERVABILITY",
-                            "MEDIUM")
+            AiAnalyzerClient.AiAnalyzeRequest req = new AiAnalyzerClient.AiAnalyzeRequest(
+                    incident.getIncidentKey(),
+                    service.getName(),
+                    incident.getTitle(),
+                    errorMessages,
+                    traceIds,
+                    metrics
             );
+            return new AnalysisInputContext(incident.getIncidentKey(), service.getName(), req, errorMessages, traceIds, metrics);
+        });
+
+        if (ctx == null) {
+            throw new ResourceNotFoundException("Incident not found: " + incidentId);
         }
 
-        try {
-            analysis.setEvidenceJson(objectMapper.writeValueAsString(evidenceList));
-            analysis.setRawResponseJson(remote != null ? objectMapper.writeValueAsString(remote) : "{}");
-        } catch (JsonProcessingException ignored) {
-            analysis.setEvidenceJson("[]");
-            analysis.setRawResponseJson("{}");
-        }
+        // Execute external AI HTTP call outside any database transaction/connection
+        AiAnalyzerClient.AiAnalyzeResponse remote = aiAnalyzerClient.analyze(ctx.request());
 
-        AiAnalysis savedAnalysis = analysisRepository.save(analysis);
+        return transactionTemplate.execute(status -> {
+            Incident incident = requireIncident(organizationId, incidentId);
+            Instant now = Instant.now();
+            AiAnalysis analysis = new AiAnalysis();
+            analysis.setId(UUID.randomUUID());
+            analysis.setIncidentId(incidentId);
+            analysis.setCreatedAt(now);
 
-        for (AiAnalyzerClient.AiRecommendationItem item : recItems) {
-            Recommendation rec = new Recommendation();
-            rec.setId(UUID.randomUUID());
-            rec.setAnalysisId(savedAnalysis.getId());
-            rec.setTitle(item.title());
-            rec.setDescription(item.description());
-            rec.setCategory(item.category() != null ? item.category() : "INVESTIGATION");
-            rec.setPriority(item.priority() != null ? item.priority() : "HIGH");
-            rec.setStatus(RecommendationStatus.SUGGESTED);
-            rec.setUpdatedAt(now);
-            recommendationRepository.save(rec);
-        }
+            List<AiAnalyzerClient.AiRecommendationItem> recItems;
+            List<String> evidenceList;
 
-        eventRepository.save(new IncidentEvent(
-                UUID.randomUUID(), incidentId, "AI_ANALYSIS_COMPLETED", actorUserId,
-                "{\"status\":\"" + savedAnalysis.getStatus() + "\",\"confidence\":" + savedAnalysis.getConfidence() + "}",
-                now));
-        auditService.record(organizationId, actorUserId, "AI_ANALYSIS_TRIGGERED", "INCIDENT",
-                incident.getIncidentKey(), "Status=" + savedAnalysis.getStatus());
+            if (remote != null && remote.possibleRootCauses() != null && !remote.possibleRootCauses().isEmpty()) {
+                AiAnalyzerClient.PossibleRootCause top = remote.possibleRootCauses().get(0);
+                analysis.setStatus(AnalysisStatus.COMPLETED);
+                analysis.setSummary(remote.summary());
+                analysis.setRootCause(top.cause());
+                analysis.setConfidence(top.confidence());
+                analysis.setModelUsed(remote.modelUsed() != null ? remote.modelUsed() : "opspilot-ai-service");
+                evidenceList = top.evidence() != null ? top.evidence() : ctx.errorMessages();
+                recItems = remote.recommendations() != null ? remote.recommendations() : List.of();
+            } else {
+                analysis.setStatus(AnalysisStatus.FAILED_FALLBACK);
+                analysis.setSummary("Fallback heuristic investigation for " + ctx.serviceName());
+                analysis.setRootCause(inferFallbackCause(ctx.errorMessages(), ctx.metrics()));
+                analysis.setConfidence(0.72);
+                analysis.setModelUsed("backend-heuristic-fallback");
+                evidenceList = ctx.errorMessages();
+                recItems = List.of(
+                        new AiAnalyzerClient.AiRecommendationItem(
+                                "Inspect recent errors and dependency saturation",
+                                "Review connection pools, downstream timeouts, and thread pool metrics for " + ctx.serviceName(),
+                                "INFRASTRUCTURE",
+                                "HIGH"),
+                        new AiAnalyzerClient.AiRecommendationItem(
+                                "Correlate distributed traces",
+                                "Check trace IDs " + String.join(", ", ctx.traceIds()) + " across upstream and downstream services.",
+                                "OBSERVABILITY",
+                                "MEDIUM")
+                );
+            }
 
-        return toAnalysisView(savedAnalysis);
+            try {
+                analysis.setEvidenceJson(objectMapper.writeValueAsString(evidenceList));
+                analysis.setRawResponseJson(remote != null ? objectMapper.writeValueAsString(remote) : "{}");
+            } catch (JsonProcessingException ignored) {
+                analysis.setEvidenceJson("[]");
+                analysis.setRawResponseJson("{}");
+            }
+
+            AiAnalysis savedAnalysis = analysisRepository.save(analysis);
+
+            for (AiAnalyzerClient.AiRecommendationItem item : recItems) {
+                Recommendation rec = new Recommendation();
+                rec.setId(UUID.randomUUID());
+                rec.setAnalysisId(savedAnalysis.getId());
+                rec.setTitle(item.title());
+                rec.setDescription(item.description());
+                rec.setCategory(item.category() != null ? item.category() : "INVESTIGATION");
+                rec.setPriority(item.priority() != null ? item.priority() : "HIGH");
+                rec.setStatus(RecommendationStatus.SUGGESTED);
+                rec.setUpdatedAt(now);
+                recommendationRepository.save(rec);
+            }
+
+            Map<String, Object> aiPayload = new LinkedHashMap<>();
+            aiPayload.put("status", savedAnalysis.getStatus().name());
+            aiPayload.put("confidence", savedAnalysis.getConfidence());
+            eventRepository.save(new IncidentEvent(
+                    UUID.randomUUID(), incidentId, "AI_ANALYSIS_COMPLETED", actorUserId,
+                    serializeJson(aiPayload),
+                    now));
+            auditService.record(organizationId, actorUserId, "AI_ANALYSIS_TRIGGERED", "INCIDENT",
+                    incident.getIncidentKey(), "Status=" + savedAnalysis.getStatus());
+
+            return toAnalysisView(savedAnalysis);
+        });
     }
 
     @Transactional(readOnly = true)
@@ -463,7 +555,11 @@ public class IncidentService {
         String assignedName = assignedId != null
                 ? userRepository.findById(assignedId).map(User::getName).orElse(null)
                 : null;
+        return toSummaryWithAssignee(i, serviceName, assignedId, assignedName);
+    }
 
+    private IncidentDtos.IncidentSummaryView toSummaryWithAssignee(
+            Incident i, String serviceName, UUID assignedId, String assignedName) {
         return new IncidentDtos.IncidentSummaryView(
                 i.getId(),
                 i.getIncidentKey(),
@@ -496,6 +592,8 @@ public class IncidentService {
         }
         List<IncidentDtos.RecommendationView> recs = recommendationRepository
                 .findByAnalysisIdOrderByPriorityAsc(a.getId()).stream()
+                .sorted(Comparator.comparingInt(r -> PRIORITY_RANK.getOrDefault(
+                        r.getPriority() != null ? r.getPriority().toUpperCase(Locale.ROOT) : "", 99)))
                 .map(r -> new IncidentDtos.RecommendationView(
                         r.getId(), r.getTitle(), r.getDescription(), r.getCategory(),
                         r.getPriority(), r.getStatus(), r.getFeedbackNote(), r.getUpdatedAt()))
@@ -505,6 +603,14 @@ public class IncidentService {
                 a.getId(), a.getIncidentId(), a.getStatus(), a.getSummary(), a.getRootCause(),
                 a.getConfidence(), a.getModelUsed(), evidence, recs, a.getCreatedAt()
         );
+    }
+
+    private String serializeJson(Map<String, Object> payload) {
+        try {
+            return objectMapper.writeValueAsString(payload);
+        } catch (JsonProcessingException ignored) {
+            return "{}";
+        }
     }
 
     private String inferFallbackCause(List<String> errors, Map<String, Object> metrics) {

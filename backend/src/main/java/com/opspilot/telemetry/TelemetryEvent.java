@@ -1,16 +1,20 @@
 package com.opspilot.telemetry;
 
 import jakarta.persistence.*;
+import org.springframework.data.domain.Persistable;
 
 import java.time.Instant;
 import java.util.UUID;
 
 @Entity
 @Table(name = "telemetry_events")
-public class TelemetryEvent {
+public class TelemetryEvent implements Persistable<UUID> {
 
     @Id
     private UUID id;
+
+    @Transient
+    private boolean newEntity = true;
 
     @Column(name = "organization_id", nullable = false)
     private UUID organizationId;
@@ -83,4 +87,15 @@ public class TelemetryEvent {
     public void setIngestedAt(Instant ingestedAt) { this.ingestedAt = ingestedAt; }
     public boolean isProcessed() { return processed; }
     public void setProcessed(boolean processed) { this.processed = processed; }
+
+    @Override
+    public boolean isNew() {
+        return newEntity;
+    }
+
+    @PostLoad
+    @PostPersist
+    void markPersisted() {
+        this.newEntity = false;
+    }
 }

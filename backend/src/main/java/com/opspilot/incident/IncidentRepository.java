@@ -11,5 +11,9 @@ public interface IncidentRepository extends JpaRepository<Incident, UUID> {
     Optional<Incident> findByIdAndOrganizationId(UUID id, UUID organizationId);
     Optional<Incident> findFirstByOrganizationIdAndServiceIdAndStatusInOrderByDetectedAtDesc(
             UUID organizationId, UUID serviceId, List<IncidentStatus> statuses);
+    Optional<Incident> findFirstByOrganizationIdAndServiceIdAndStatusInOrderByResolvedAtDesc(
+            UUID organizationId, UUID serviceId, List<IncidentStatus> statuses);
+    boolean existsByOrganizationIdAndServiceIdAndStatusInAndIdNot(
+            UUID organizationId, UUID serviceId, List<IncidentStatus> statuses, UUID excludeIncidentId);
     long countByOrganizationId(UUID organizationId);
 }
