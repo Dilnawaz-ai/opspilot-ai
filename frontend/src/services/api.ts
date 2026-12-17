@@ -302,6 +302,12 @@ function isDemoMode(): boolean {
   return localStorage.getItem('opspilot_token') === DEMO_TOKEN;
 }
 
+let onUnauthorized: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = localStorage.getItem('opspilot_token');
   const headers: Record<string, string> = {
@@ -313,26 +319,28 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (!res.ok) {
+    if (res.status === 401 && path !== '/api/v1/auth/login') {
+      onUnauthorized?.();
+    }
     const errText = await res.text();
-    throw new Error(errText || `Request failed with status ${res.status}`);
+    let parsedMessage = errText;
+    try {
+      const json = JSON.parse(errText) as { message?: string };
+      if (json.message) parsedMessage = json.message;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(parsedMessage || `Request failed with status ${res.status}`);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
   async login(email: string, password: string): Promise<AuthResponse> {
-    try {
-      return await request<AuthResponse>('/api/v1/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email, password }),
-      });
-    } catch {
-      const demo = DEMO_USERS.find((u) => u.email.toLowerCase() === email.toLowerCase());
-      if (demo && password === 'OpsPilot@123') {
-        return { token: DEMO_TOKEN, user: demo };
-      }
-      throw new Error('Invalid credentials or backend offline. Try Demo Sandbox below.');
-    }
+    return request<AuthResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
   },
 
   async loginDemo(): Promise<AuthResponse> {
@@ -381,9 +389,13 @@ export const api = {
   }): Promise<IncidentSummary> {
     if (isDemoMode()) {
       const svc = demoServices.find((s) => s.id === payload.serviceId) ?? demoServices[0];
+      const maxNum = demoIncidents.reduce((max, i) => {
+        const num = Number.parseInt(i.incidentKey.replace('INC-', ''), 10);
+        return Number.isFinite(num) && num > max ? num : max;
+      }, 100);
       const inc: IncidentSummary = {
         id: `inc-${Date.now()}`,
-        incidentKey: `INC-${102 + demoIncidents.length}`,
+        incidentKey: `INC-${maxNum + 1}`,
         serviceId: svc.id,
         serviceName: svc.name,
         title: payload.title,
@@ -432,7 +444,12 @@ export const api = {
           ...inc,
           status,
           updatedAt: new Date().toISOString(),
-          resolvedAt: status === 'RESOLVED' || status === 'CLOSED' ? new Date().toISOString() : inc.resolvedAt,
+          acknowledgedAt:
+            status === 'INVESTIGATING' && !inc.acknowledgedAt ? new Date().toISOString() : inc.acknowledgedAt,
+          resolvedAt:
+            status === 'RESOLVED' || status === 'CLOSED'
+              ? inc.resolvedAt ?? new Date().toISOString()
+              : null,
         };
         if (demoDetails[id]) {
           demoDetails[id].incident = updated;
@@ -444,14 +461,20 @@ export const api = {
             createdAt: new Date().toISOString(),
           });
         }
-        if (status === 'RESOLVED') {
-          demoServices = demoServices.map((s) =>
-            s.id === inc.serviceId ? { ...s, healthStatus: 'HEALTHY', errorRate: 0.4, avgLatencyMs: 92 } : s
-          );
-        }
         return updated;
       });
-      return demoIncidents.find((i) => i.id === id)!;
+      const target = demoIncidents.find((i) => i.id === id);
+      if (target && (status === 'RESOLVED' || status === 'CLOSED')) {
+        const hasOtherActive = demoIncidents.some(
+          (i) => i.id !== id && i.serviceId === target.serviceId && i.status !== 'RESOLVED' && i.status !== 'CLOSED'
+        );
+        if (!hasOtherActive) {
+          demoServices = demoServices.map((s) =>
+            s.id === target.serviceId ? { ...s, healthStatus: 'HEALTHY', errorRate: 0, avgLatencyMs: 0 } : s
+          );
+        }
+      }
+      return target!;
     }
     return request<IncidentSummary>(`/api/v1/incidents/${id}/status`, {
       method: 'PATCH',
@@ -497,10 +520,38 @@ export const api = {
 
   async triggerAiAnalysis(id: string): Promise<AiAnalysis> {
     if (isDemoMode()) {
-      const analysis: AiAnalysis = demoDetails['inc-101'].latestAnalysis!;
       if (!demoDetails[id]) {
         demoDetails[id] = await this.getIncidentDetail(id);
       }
+      const inc = demoDetails[id].incident;
+      const analysis: AiAnalysis =
+        id === 'inc-101' && demoDetails['inc-101'].latestAnalysis
+          ? demoDetails['inc-101'].latestAnalysis
+          : {
+              id: `ana-${Date.now()}`,
+              incidentId: inc.id,
+              status: 'COMPLETED',
+              summary: `${inc.serviceName} is experiencing degradation (${inc.errorRate ?? 0}% error rate, ${inc.avgLatencyMs ?? 0} ms avg latency).`,
+              rootCause: inc.description || `Elevated failure signals in ${inc.serviceName}`,
+              confidence: 0.84,
+              modelUsed: 'opspilot-deterministic-correlator-v1',
+              evidence: [
+                `Incident ${inc.incidentKey} triggered on ${inc.triggerMetric ?? 'ERROR_RATE'}`,
+                `Observed error rate at ${inc.errorRate ?? 0}%`,
+              ],
+              recommendations: [
+                {
+                  id: `rec-${Date.now()}`,
+                  title: `Inspect recent logs and dependencies for ${inc.serviceName}`,
+                  description: 'Verify upstream timeouts, pool limits, and recent deployments.',
+                  category: 'INVESTIGATION',
+                  priority: 'HIGH',
+                  status: 'SUGGESTED',
+                  updatedAt: new Date().toISOString(),
+                },
+              ],
+              createdAt: new Date().toISOString(),
+            };
       demoDetails[id].latestAnalysis = analysis;
       return analysis;
     }
@@ -535,6 +586,7 @@ export const api = {
           !q ||
           l.message.toLowerCase().includes(q) ||
           (l.traceId ?? '').toLowerCase().includes(q) ||
+          l.eventId.toLowerCase().includes(q) ||
           l.serviceName.toLowerCase().includes(q);
         return svcMatch && qMatch;
       });
@@ -578,35 +630,58 @@ export const api = {
       ];
       return;
     }
-    await request('/api/v1/telemetry/events', {
-      method: 'POST',
-      body: JSON.stringify({
-        eventId: `evt-sim-${Date.now()}`,
-        serviceName: 'payment-service',
-        eventType: 'ERROR',
-        traceId: `trace-sim-${Date.now()}`,
-        requestId: `req-${Date.now()}`,
-        message: 'Simulated HikariPool-1 - Database connection timeout',
-        metadata: { environment: 'production', httpStatus: 503, responseTimeMs: 5250 },
-      }),
-    });
+    const ts = Date.now();
+    for (let i = 1; i <= 3; i += 1) {
+      await request('/api/v1/telemetry/events', {
+        method: 'POST',
+        body: JSON.stringify({
+          eventId: `evt-sim-${ts}-${i}`,
+          serviceName: 'payment-service',
+          eventType: 'ERROR',
+          traceId: `trace-sim-${ts}`,
+          requestId: `req-${ts}-${i}`,
+          message: 'Simulated HikariPool-1 - Database connection timeout',
+          metadata: { environment: 'production', httpStatus: 503, responseTimeMs: 5250 },
+        }),
+      });
+    }
   },
 
   async getAnalytics(): Promise<AnalyticsOverview> {
     if (isDemoMode()) {
       const active = demoIncidents.filter((i) => i.status !== 'RESOLVED' && i.status !== 'CLOSED').length;
-      const critical = demoIncidents.filter((i) => i.severity === 'CRITICAL' && i.status !== 'RESOLVED').length;
+      const critical = demoIncidents.filter(
+        (i) => i.severity === 'CRITICAL' && i.status !== 'RESOLVED' && i.status !== 'CLOSED'
+      ).length;
       const resolved = demoIncidents.filter((i) => i.status === 'RESOLVED' || i.status === 'CLOSED').length;
       const healthy = demoServices.filter((s) => s.healthStatus === 'HEALTHY').length;
+
+      const ackDurations = demoIncidents
+        .filter((i) => i.acknowledgedAt)
+        .map((i) => (Date.parse(i.acknowledgedAt!) - Date.parse(i.detectedAt)) / 60_000);
+      const resDurations = demoIncidents
+        .filter((i) => (i.status === 'RESOLVED' || i.status === 'CLOSED') && i.resolvedAt)
+        .map((i) => (Date.parse(i.resolvedAt!) - Date.parse(i.detectedAt)) / 60_000);
+      const mtta = ackDurations.length
+        ? Math.round((ackDurations.reduce((a, b) => a + b, 0) / ackDurations.length) * 10) / 10
+        : 0;
+      const mttr = resDurations.length
+        ? Math.round((resDurations.reduce((a, b) => a + b, 0) / resDurations.length) * 10) / 10
+        : 0;
+      const analyzedCount = demoIncidents.filter((i) => demoDetails[i.id]?.latestAnalysis).length;
+      const aiCompletion = demoIncidents.length
+        ? Math.round((analyzedCount / demoIncidents.length) * 1000) / 10
+        : 100;
+
       return {
         totalIncidents: demoIncidents.length,
         activeIncidents: active,
         criticalIncidents: critical,
         resolvedIncidents: resolved,
-        mttaMinutes: 3.5,
-        mttrMinutes: 24.0,
+        mttaMinutes: mtta,
+        mttrMinutes: mttr,
         serviceAvailabilityPct: Math.round((healthy / demoServices.length) * 1000) / 10,
-        aiAnalysisCompletionRatePct: 100,
+        aiAnalysisCompletionRatePct: aiCompletion,
         problematicServices: demoServices.map((s) => ({
           serviceName: s.name,
           incidentCount: demoIncidents.filter((i) => i.serviceId === s.id).length,
@@ -636,6 +711,12 @@ export const api = {
       const detail = await this.getIncidentDetail(id);
       const inc = detail.incident;
       const ai = detail.latestAnalysis;
+      const ttaSeconds = inc.acknowledgedAt
+        ? Math.max(0, Math.round((Date.parse(inc.acknowledgedAt) - Date.parse(inc.detectedAt)) / 1000))
+        : null;
+      const ttrSeconds = inc.resolvedAt
+        ? Math.max(0, Math.round((Date.parse(inc.resolvedAt) - Date.parse(inc.detectedAt)) / 1000))
+        : null;
       const rootCause = ai?.rootCause ?? 'Pending investigation';
       const recs = ai?.recommendations.map((r) => `[${r.status}] ${r.title}`) ?? [];
       const markdownReport = [
@@ -644,6 +725,8 @@ export const api = {
         `- **Title:** ${inc.title}`,
         `- **Severity / Status:** ${inc.severity} / ${inc.status}`,
         `- **Detected At (UTC):** ${inc.detectedAt}`,
+        `- **Time to Acknowledge:** ${ttaSeconds != null ? `${ttaSeconds}s` : 'N/A'}`,
+        `- **Time to Resolve:** ${ttrSeconds != null ? `${ttrSeconds}s` : 'Open'}`,
         '',
         '## Suspected Root Cause',
         rootCause,
@@ -657,6 +740,8 @@ export const api = {
         title: inc.title,
         severity: inc.severity,
         status: inc.status,
+        timeToAcknowledgeSeconds: ttaSeconds,
+        timeToResolveSeconds: ttrSeconds,
         rootCause,
         confidence: ai?.confidence ?? null,
         recommendations: recs,

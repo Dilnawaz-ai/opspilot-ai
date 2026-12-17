@@ -21,6 +21,9 @@ public class Organization {
     @Column(nullable = false, unique = true, length = 150)
     private String slug;
 
+    @Column(name = "next_incident_seq", nullable = false)
+    private long nextIncidentSeq = 101L;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 
@@ -31,6 +34,7 @@ public class Organization {
         this.id = id;
         this.name = name;
         this.slug = slug;
+        this.nextIncidentSeq = 101L;
         this.createdAt = createdAt;
     }
 
@@ -40,6 +44,8 @@ public class Organization {
     public void setName(String name) { this.name = name; }
     public String getSlug() { return slug; }
     public void setSlug(String slug) { this.slug = slug; }
+    public long getNextIncidentSeq() { return nextIncidentSeq; }
+    public void setNextIncidentSeq(long nextIncidentSeq) { this.nextIncidentSeq = nextIncidentSeq; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
 }

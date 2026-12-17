@@ -15,16 +15,20 @@ export const ServicesPage: React.FC<ServicesPageProps> = ({ services, role, onRe
   const [environment, setEnvironment] = useState('production');
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
     setSubmitting(true);
+    setError(null);
     try {
       await api.registerService({ name, environment, description });
       setName('');
       setDescription('');
       onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register service.');
     } finally {
       setSubmitting(false);
     }
@@ -32,6 +36,11 @@ export const ServicesPage: React.FC<ServicesPageProps> = ({ services, role, onRe
 
   return (
     <div className="space-y-6">
+      {error && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
       {role !== 'VIEWER' && (
         <form
           onSubmit={handleCreate}

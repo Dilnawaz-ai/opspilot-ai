@@ -2,6 +2,7 @@ package com.opspilot.incident;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 
 import java.time.Instant;
 import java.util.List;
@@ -14,7 +15,7 @@ public final class IncidentDtos {
 
     public record CreateIncidentRequest(
             @NotNull UUID serviceId,
-            @NotBlank String title,
+            @NotBlank @Size(max = 255) String title,
             String description,
             @NotNull IncidentSeverity severity
     ) {}

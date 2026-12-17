@@ -1,9 +1,12 @@
 import json
+import logging
 import os
 import httpx
 from app.analyzer.evidence_correlator import deduplicate_errors, deterministic_analyze
 from app.prompts.rca_prompt import SYSTEM_PROMPT, build_user_prompt
 from app.schemas.analysis import AnalyzeIncidentRequest, AnalyzeIncidentResponse
+
+logger = logging.getLogger(__name__)
 
 
 async def analyze_with_llm_or_fallback(request: AnalyzeIncidentRequest) -> AnalyzeIncidentResponse:
@@ -47,6 +50,11 @@ async def analyze_with_llm_or_fallback(request: AnalyzeIncidentRequest) -> Analy
             parsed = json.loads(content)
             parsed["model_used"] = model
             return AnalyzeIncidentResponse.model_validate(parsed)
-    except Exception:
+    except Exception as exc:
         # Resilient fallback: never fail incident investigation when external LLM is unavailable
+        logger.warning(
+            "LLM analysis failed for incident %s (%s); falling back to deterministic analyzer",
+            request.incident_id,
+            exc,
+        )
         return deterministic_analyze(request)

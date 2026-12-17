@@ -23,10 +23,16 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
   const [postmortem, setPostmortem] = useState<PostmortemReport | null>(null);
   const [comment, setComment] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
-    const data = await api.getIncidentDetail(incidentId);
-    setDetail(data);
+    try {
+      setError(null);
+      const data = await api.getIncidentDetail(incidentId);
+      setDetail(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load incident details.');
+    }
   };
 
   useEffect(() => {
@@ -34,30 +40,49 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
   }, [incidentId]);
 
   if (!detail) {
-    return <div className="text-sm text-slate-400">Loading incident investigation...</div>;
+    return error ? (
+      <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200">
+        {error}
+      </div>
+    ) : (
+      <div className="text-sm text-slate-400">Loading incident investigation...</div>
+    );
   }
 
   const { incident, timeline, comments, latestAnalysis } = detail;
 
   const handleStatusChange = async (status: IncidentStatus) => {
-    await api.updateIncidentStatus(incident.id, status, `Updated via OpsPilot UI to ${status}`);
-    await load();
-    onUpdated();
+    try {
+      setError(null);
+      await api.updateIncidentStatus(incident.id, status, `Updated via OpsPilot UI to ${status}`);
+      await load();
+      onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update incident status.');
+    }
   };
 
   const handleAssign = async (userId: string) => {
     if (!userId) return;
-    await api.assignIncident(incident.id, userId);
-    await load();
-    onUpdated();
+    try {
+      setError(null);
+      await api.assignIncident(incident.id, userId);
+      await load();
+      onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to assign engineer.');
+    }
   };
 
   const handleAnalyze = async () => {
     setAnalyzing(true);
+    setError(null);
     try {
       await api.triggerAiAnalysis(incident.id);
       await load();
       onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to run AI analysis.');
     } finally {
       setAnalyzing(false);
     }
@@ -66,19 +91,34 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
   const handleComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!comment.trim()) return;
-    await api.addComment(incident.id, comment);
-    setComment('');
-    await load();
+    try {
+      setError(null);
+      await api.addComment(incident.id, comment);
+      setComment('');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to post comment.');
+    }
   };
 
   const handleVerifyRec = async (recId: string) => {
-    await api.updateRecommendation(recId, 'VERIFIED');
-    await load();
+    try {
+      setError(null);
+      await api.updateRecommendation(recId, 'VERIFIED');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to verify recommendation.');
+    }
   };
 
   const handleExportPostmortem = async () => {
-    const report = await api.getPostmortem(incident.id);
-    setPostmortem(report);
+    try {
+      setError(null);
+      const report = await api.getPostmortem(incident.id);
+      setPostmortem(report);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export postmortem.');
+    }
   };
 
   return (
@@ -90,6 +130,12 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
         <ArrowLeft className="h-4 w-4" />
         Back to Incidents
       </button>
+
+      {error && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
 
       <div className="rounded-xl border border-panelBorder bg-panel p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -103,42 +149,46 @@ export const IncidentDetailPage: React.FC<IncidentDetailPageProps> = ({
             <p className="mt-1 text-sm text-slate-400">{incident.description}</p>
           </div>
 
-          {role !== 'VIEWER' && (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                onClick={() => void handleExportPostmortem()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Export Postmortem
-              </button>
-              <select
-                value={incident.assignedToId ?? ''}
-                onChange={(e) => void handleAssign(e.target.value)}
-                className="rounded-lg border border-panelBorder bg-slate-900 px-3 py-1.5 text-xs text-white"
-              >
-                <option value="">Assign engineer...</option>
-                {team.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} ({m.role})
-                  </option>
-                ))}
-              </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => void handleExportPostmortem()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Postmortem
+            </button>
+            {role !== 'VIEWER' && (
+              <>
+                <select
+                  value={incident.assignedToId ?? ''}
+                  onChange={(e) => void handleAssign(e.target.value)}
+                  className="rounded-lg border border-panelBorder bg-slate-900 px-3 py-1.5 text-xs text-white"
+                >
+                  <option value="">Assign engineer...</option>
+                  {team.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.role})
+                    </option>
+                  ))}
+                </select>
 
-              <button
-                onClick={() => void handleStatusChange('MITIGATED')}
-                className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
-              >
-                Mark Mitigated
-              </button>
-              <button
-                onClick={() => void handleStatusChange('RESOLVED')}
-                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
-              >
-                Resolve Incident
-              </button>
-            </div>
-          )}
+                <button
+                  onClick={() => void handleStatusChange('MITIGATED')}
+                  disabled={incident.status === 'MITIGATED' || incident.status === 'RESOLVED' || incident.status === 'CLOSED'}
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                >
+                  Mark Mitigated
+                </button>
+                <button
+                  onClick={() => void handleStatusChange('RESOLVED')}
+                  disabled={incident.status === 'RESOLVED' || incident.status === 'CLOSED'}
+                  className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                >
+                  Resolve Incident
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

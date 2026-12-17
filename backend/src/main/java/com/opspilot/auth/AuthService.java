@@ -50,9 +50,12 @@ public class AuthService {
 
         Instant now = Instant.now();
         String slug = toSlug(request.organizationName());
-        Organization org = organizationRepository.findBySlug(slug)
-                .orElseGet(() -> organizationRepository.save(
-                        new Organization(UUID.randomUUID(), request.organizationName().trim(), slug, now)));
+        if (organizationRepository.findBySlug(slug).isPresent()) {
+            throw new BusinessConflictException(
+                    "Organization '" + request.organizationName().trim() + "' already exists. Contact an organization admin to be added.");
+        }
+        Organization org = organizationRepository.save(
+                new Organization(UUID.randomUUID(), request.organizationName().trim(), slug, now));
 
         User user = userRepository.save(new User(
                 UUID.randomUUID(),
@@ -78,6 +81,34 @@ public class AuthService {
                 token,
                 new AuthDtos.UserSummary(user.getId(), user.getName(), user.getEmail(), role, org.getId(), org.getName())
         );
+    }
+
+    @Transactional
+    public AuthDtos.UserSummary addTeamMember(
+            UUID organizationId, UUID actorUserId, AuthDtos.InviteMemberRequest request) {
+        if (userRepository.existsByEmailIgnoreCase(request.email().trim())) {
+            throw new BusinessConflictException("An account with this email already exists");
+        }
+        Organization org = organizationRepository.findById(organizationId)
+                .orElseThrow(() -> new IllegalStateException("Organization not found"));
+
+        Instant now = Instant.now();
+        User user = userRepository.save(new User(
+                UUID.randomUUID(),
+                request.name().trim(),
+                request.email().trim().toLowerCase(Locale.ROOT),
+                passwordEncoder.encode(request.password()),
+                now
+        ));
+        Role role = request.role() != null ? request.role() : Role.ENGINEER;
+        memberRepository.save(new OrganizationMember(
+                UUID.randomUUID(), organizationId, user.getId(), role, now
+        ));
+
+        auditService.record(organizationId, actorUserId, "MEMBER_ADDED", "USER", user.getId().toString(),
+                "Added " + user.getEmail() + " with role " + role);
+
+        return new AuthDtos.UserSummary(user.getId(), user.getName(), user.getEmail(), role, org.getId(), org.getName());
     }
 
     @Transactional(readOnly = true)
