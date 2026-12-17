@@ -9,5 +9,6 @@ import java.util.UUID;
 public interface OrganizationMemberRepository extends JpaRepository<OrganizationMember, UUID> {
     Optional<OrganizationMember> findFirstByUserId(UUID userId);
     Optional<OrganizationMember> findByOrganizationIdAndUserId(UUID organizationId, UUID userId);
+    boolean existsByOrganizationIdAndUserId(UUID organizationId, UUID userId);
     List<OrganizationMember> findByOrganizationId(UUID organizationId);
 }

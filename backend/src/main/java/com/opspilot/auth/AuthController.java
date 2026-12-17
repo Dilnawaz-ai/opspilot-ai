@@ -48,4 +48,13 @@ public class AuthController {
     public List<AuthDtos.UserSummary> listTeam() {
         return authService.listTeamMembers(SecurityUtils.currentUser().getOrganizationId());
     }
+
+    @PostMapping("/team/members")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<AuthDtos.UserSummary> addTeamMember(
+            @Valid @RequestBody AuthDtos.InviteMemberRequest request) {
+        AuthenticatedUser actor = SecurityUtils.currentUser();
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(authService.addTeamMember(actor.getOrganizationId(), actor.getUserId(), request));
+    }
 }

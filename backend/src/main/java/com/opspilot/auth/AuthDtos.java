@@ -20,6 +20,13 @@ public final class AuthDtos {
             Role role
     ) {}
 
+    public record InviteMemberRequest(
+            @NotBlank @Size(min = 2, max = 120) String name,
+            @NotBlank @Email String email,
+            @NotBlank @Size(min = 6, max = 100) String password,
+            Role role
+    ) {}
+
     public record LoginRequest(
             @NotBlank @Email String email,
             @NotBlank String password

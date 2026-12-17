@@ -6,7 +6,7 @@ import java.time.Instant;
 import java.util.UUID;
 
 @Entity
-@Table(name = "incidents")
+@Table(name = "incidents", uniqueConstraints = @UniqueConstraint(name = "uk_incidents_org_key", columnNames = {"organization_id", "incident_key"}))
 public class Incident {
 
     @Id
@@ -18,7 +18,7 @@ public class Incident {
     @Column(name = "service_id", nullable = false)
     private UUID serviceId;
 
-    @Column(name = "incident_key", nullable = false, unique = true, length = 64)
+    @Column(name = "incident_key", nullable = false, length = 64)
     private String incidentKey;
 
     @Column(nullable = false, length = 255)
