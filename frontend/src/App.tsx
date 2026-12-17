@@ -8,7 +8,7 @@ import { LogsPage } from './pages/LogsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { TeamAuditPage } from './pages/TeamAuditPage';
-import { api } from './services/api';
+import { api, setUnauthorizedHandler } from './services/api';
 import {
   AnalyticsOverview,
   AuthResponse,
@@ -17,11 +17,19 @@ import {
   UserSummary,
 } from './types/opspilot';
 
-export function App() {
-  const [user, setUser] = useState<UserSummary | null>(() => {
+function loadStoredUser(): UserSummary | null {
+  try {
     const raw = localStorage.getItem('opspilot_user');
     return raw ? (JSON.parse(raw) as UserSummary) : null;
-  });
+  } catch {
+    localStorage.removeItem('opspilot_user');
+    localStorage.removeItem('opspilot_token');
+    return null;
+  }
+}
+
+export function App() {
+  const [user, setUser] = useState<UserSummary | null>(() => loadStoredUser());
   const [tab, setTab] = useState<NavTab>('overview');
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
   const [services, setServices] = useState<ServiceItem[]>([]);
@@ -29,18 +37,37 @@ export function App() {
   const [analytics, setAnalytics] = useState<AnalyticsOverview | null>(null);
   const [team, setTeam] = useState<UserSummary[]>([]);
   const [simulating, setSimulating] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
+  const handleLogout = () => {
+    localStorage.removeItem('opspilot_token');
+    localStorage.removeItem('opspilot_user');
+    setUser(null);
+    setSelectedIncidentId(null);
+    setWorkspaceError(null);
+  };
+
+  useEffect(() => {
+    setUnauthorizedHandler(handleLogout);
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   const loadWorkspace = async () => {
-    const [svcs, incs, ov, members] = await Promise.all([
-      api.listServices(),
-      api.listIncidents(),
-      api.getAnalytics(),
-      api.listTeam(),
-    ]);
-    setServices(svcs);
-    setIncidents(incs);
-    setAnalytics(ov);
-    setTeam(members);
+    try {
+      setWorkspaceError(null);
+      const [svcs, incs, ov, members] = await Promise.all([
+        api.listServices(),
+        api.listIncidents(),
+        api.getAnalytics(),
+        api.listTeam(),
+      ]);
+      setServices(svcs);
+      setIncidents(incs);
+      setAnalytics(ov);
+      setTeam(members);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to load workspace data.');
+    }
   };
 
   useEffect(() => {
@@ -52,22 +79,19 @@ export function App() {
   const handleAuthSuccess = (auth: AuthResponse) => {
     localStorage.setItem('opspilot_token', auth.token);
     localStorage.setItem('opspilot_user', JSON.stringify(auth.user));
+    setWorkspaceError(null);
     setUser(auth.user);
-  };
-
-  const handleLogout = () => {
-    localStorage.removeItem('opspilot_token');
-    localStorage.removeItem('opspilot_user');
-    setUser(null);
-    setSelectedIncidentId(null);
   };
 
   const handleSimulateFailure = async () => {
     setSimulating(true);
+    setWorkspaceError(null);
     try {
       await api.ingestSimulatedFailure();
       await loadWorkspace();
       setTab('logs');
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to simulate failure.');
     } finally {
       setSimulating(false);
     }
@@ -89,6 +113,11 @@ export function App() {
       onSimulateFailure={() => void handleSimulateFailure()}
       simulating={simulating}
     >
+      {workspaceError && (
+        <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+          {workspaceError}
+        </div>
+      )}
       {selectedIncidentId ? (
         <IncidentDetailPage
           incidentId={selectedIncidentId}
