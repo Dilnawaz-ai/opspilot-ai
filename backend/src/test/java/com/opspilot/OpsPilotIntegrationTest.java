@@ -14,8 +14,15 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -165,5 +172,222 @@ class OpsPilotIntegrationTest {
         mockMvc.perform(get("/api/v1/services/" + serviceId + "/health")
                         .header("Authorization", "Bearer " + orgBViewerToken))
                 .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void multiTenantIncidentKeysDoNotCollideAndRegistrationBlocksOrgTakeover() throws Exception {
+        String org1Token = registerAndGetToken("Org1 Admin", "admin1@tenant1.io", "Tenant One", Role.ADMIN);
+        String org2Token = registerAndGetToken("Org2 Admin", "admin2@tenant2.io", "Tenant Two", Role.ADMIN);
+
+        // Attempt to hijack existing organization via /register -> 409 Conflict
+        mockMvc.perform(post("/api/v1/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "name", "Attacker",
+                                "email", "attacker@evil.io",
+                                "password", "SecretPass@123",
+                                "organizationName", "Tenant One",
+                                "role", "ADMIN"
+                        ))))
+                .andExpect(status().isConflict());
+
+        // Org1 admin can invite a team member via authenticated endpoint
+        mockMvc.perform(post("/api/v1/team/members")
+                        .header("Authorization", "Bearer " + org1Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "name", "Tenant1 Engineer",
+                                "email", "eng1@tenant1.io",
+                                "password", "SecretPass@123",
+                                "role", "ENGINEER"
+                        ))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.role").value("ENGINEER"));
+
+        // Register services in both orgs and create incidents -> both get INC-101 without global key collision
+        MvcResult svc1 = mockMvc.perform(post("/api/v1/services")
+                        .header("Authorization", "Bearer " + org1Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "name", "checkout-api",
+                                "environment", "production"
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String svc1Id = objectMapper.readTree(svc1.getResponse().getContentAsString()).get("id").asText();
+
+        MvcResult svc2 = mockMvc.perform(post("/api/v1/services")
+                        .header("Authorization", "Bearer " + org2Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "name", "checkout-api",
+                                "environment", "production"
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String svc2Id = objectMapper.readTree(svc2.getResponse().getContentAsString()).get("id").asText();
+
+        MvcResult inc1 = mockMvc.perform(post("/api/v1/incidents")
+                        .header("Authorization", "Bearer " + org1Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "serviceId", svc1Id,
+                                "title", "Tenant 1 latency spike",
+                                "severity", "HIGH"
+                        ))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.incidentKey").value("INC-101"))
+                .andReturn();
+        String inc1Id = objectMapper.readTree(inc1.getResponse().getContentAsString()).get("id").asText();
+
+        mockMvc.perform(post("/api/v1/incidents")
+                        .header("Authorization", "Bearer " + org2Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "serviceId", svc2Id,
+                                "title", "Tenant 2 latency spike",
+                                "severity", "HIGH"
+                        ))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.incidentKey").value("INC-101"));
+
+        // Cross-tenant engineer assignment is rejected
+        String org2UserId = objectMapper.readTree(
+                mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + org2Token))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString()
+        ).get("id").asText();
+
+        mockMvc.perform(post("/api/v1/incidents/" + inc1Id + "/assign")
+                        .header("Authorization", "Bearer " + org1Token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("assigneeUserId", org2UserId))))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void postResolutionHealthyTelemetryDoesNotRetriggerDuplicateIncident() throws Exception {
+        String token = registerAndGetToken("Ops Admin", "ops@gamma.io", "Gamma Cloud", Role.ADMIN);
+
+        MvcResult svcRes = mockMvc.perform(post("/api/v1/services")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "name", "gateway-service",
+                                "environment", "production"
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String serviceId = objectMapper.readTree(svcRes.getResponse().getContentAsString()).get("id").asText();
+
+        for (int i = 1; i <= 3; i++) {
+            mockMvc.perform(post("/api/v1/telemetry/events")
+                            .header("Authorization", "Bearer " + token)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of(
+                                    "eventId", "evt-gamma-err-" + i,
+                                    "serviceName", "gateway-service",
+                                    "eventType", "ERROR",
+                                    "message", "Upstream timeout 504",
+                                    "metadata", Map.of("environment", "production", "httpStatus", 504, "responseTimeMs", 4200)
+                            ))))
+                    .andExpect(status().isAccepted());
+        }
+
+        JsonNode initialIncidents = objectMapper.readTree(
+                mockMvc.perform(get("/api/v1/incidents").header("Authorization", "Bearer " + token))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString());
+        assertThat(initialIncidents.size()).isEqualTo(1);
+        String incidentId = initialIncidents.get(0).get("id").asText();
+
+        mockMvc.perform(patch("/api/v1/incidents/" + incidentId + "/status")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("status", "RESOLVED", "note", "Fixed"))))
+                .andExpect(status().isOk());
+
+        // Single healthy INFO event immediately after resolution must NOT re-trigger from pre-resolution errors
+        mockMvc.perform(post("/api/v1/telemetry/events")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "eventId", "evt-gamma-ok-1",
+                                "serviceName", "gateway-service",
+                                "eventType", "INFO",
+                                "message", "Healthcheck passed",
+                                "metadata", Map.of("environment", "production", "httpStatus", 200, "responseTimeMs", 45)
+                        ))))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.detectedIncidentId").doesNotExist());
+
+        JsonNode afterIncidents = objectMapper.readTree(
+                mockMvc.perform(get("/api/v1/incidents").header("Authorization", "Bearer " + token))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString());
+        assertThat(afterIncidents.size()).isEqualTo(1);
+
+        mockMvc.perform(get("/api/v1/services/" + serviceId + "/health")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.healthStatus").value("HEALTHY"));
+    }
+
+    @Test
+    void concurrentDuplicateTelemetryDoesNotCauseServerError() throws Exception {
+        String token = registerAndGetToken("Race Admin", "race@delta.io", "Delta Systems", Role.ADMIN);
+        mockMvc.perform(post("/api/v1/services")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "name", "ledger-service",
+                                "environment", "production"
+                        ))))
+                .andExpect(status().isCreated());
+
+        int threads = 6;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        String payload = objectMapper.writeValueAsString(Map.of(
+                "eventId", "evt-race-shared-1",
+                "serviceName", "ledger-service",
+                "eventType", "ERROR",
+                "message", "Concurrent retry test"
+        ));
+
+        List<Callable<Integer>> tasks = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            tasks.add(() -> {
+                ready.countDown();
+                start.await();
+                MvcResult res = mockMvc.perform(post("/api/v1/telemetry/events")
+                                .header("Authorization", "Bearer " + token)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(payload))
+                        .andReturn();
+                return res.getResponse().getStatus();
+            });
+        }
+
+        List<Future<Integer>> futures = new ArrayList<>();
+        for (Callable<Integer> t : tasks) {
+            futures.add(pool.submit(t));
+        }
+        ready.await();
+        start.countDown();
+
+        int acceptedCount = 0;
+        int duplicateOkCount = 0;
+        for (Future<Integer> f : futures) {
+            int status = f.get();
+            assertThat(status).isIn(200, 202);
+            if (status == 202) acceptedCount++;
+            if (status == 200) duplicateOkCount++;
+        }
+        pool.shutdown();
+
+        assertThat(acceptedCount).isEqualTo(1);
+        assertThat(duplicateOkCount).isEqualTo(threads - 1);
     }
 }
